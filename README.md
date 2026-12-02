@@ -21,5 +21,3 @@ defaults to `baseline`. Git ignores `results/`. The JSON records the run
 settings and summary metrics. The
 CSV contains raw forward-pass and token timings for a warmed-up request with
 synchronized CUDA forward passes.
-
-See the [system design and phase roadmap](plans/system-design.md).
