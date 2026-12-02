@@ -1,4 +1,4 @@
-"""Measure single-request performance for full-sequence generation."""
+"""Measure single-request performance with or without KV caching."""
 from __future__ import annotations
 
 import argparse
@@ -18,6 +18,7 @@ import torch
 matplotlib.use("Agg")  # Render PNGs without a display.
 import matplotlib.pyplot as plt
 
+from llm_engine.cache.kv_cache import KVCache
 from llm_engine.config import DEFAULT_MODEL
 from llm_engine.model.runner import ModelRunner
 from llm_engine.sampling.sampler import Sampler, SamplingParams
@@ -26,7 +27,9 @@ from llm_engine.sampling.sampler import Sampler, SamplingParams
 BASELINE_PROMPT = "The future of computing is"
 
 
-def bench_baseline(runner: ModelRunner, prompt: str, params: SamplingParams) -> dict:
+def bench_baseline(
+    runner: ModelRunner, prompt: str, params: SamplingParams, *, cached: bool = False
+) -> dict:
     """Measure a warmed-up request from tokenization through text decoding."""
     if params.max_tokens < 1:
         raise ValueError("max_tokens must be at least 1")
@@ -35,7 +38,14 @@ def bench_baseline(runner: ModelRunner, prompt: str, params: SamplingParams) -> 
     sampler = Sampler()
 
     warmup_ids = torch.tensor(runner.tokenizer.encode(prompt), device=device)
-    runner.forward(warmup_ids)
+    if cached:
+        warmup_cache = KVCache(runner.config, len(warmup_ids) + params.max_tokens - 1, device)
+        runner.forward_cached(warmup_ids, warmup_cache)
+        if params.max_tokens > 1:
+            runner.forward_cached(warmup_ids[-1:], warmup_cache)
+        del warmup_cache
+    else:
+        runner.forward(warmup_ids)
     torch.cuda.synchronize(device)
     del warmup_ids
     torch.cuda.reset_peak_memory_stats(device)
@@ -45,21 +55,28 @@ def bench_baseline(runner: ModelRunner, prompt: str, params: SamplingParams) -> 
     request_start = time.perf_counter()
     ids = torch.tensor(runner.tokenizer.encode(prompt), device=device)
     prompt_tokens = len(ids)
+    cache = KVCache(runner.config, prompt_tokens + params.max_tokens - 1, device) if cached else None
+    output_ids = []
 
     for _ in range(params.max_tokens):
         # Finish input preparation before timing the forward pass.
         torch.cuda.synchronize(device)
         start_time = time.perf_counter()
-        logits = runner.forward(ids)
+        logits = runner.forward_cached(ids, cache) if cache is not None else runner.forward(ids)
         torch.cuda.synchronize(device)
         forward_pass_latencies_ms.append((time.perf_counter() - start_time) * 1000)
         token = sampler.sample(logits[-1], params)
         if token == params.stop_token_id:
             break
         token_times_since_request_start_ms.append((time.perf_counter() - request_start) * 1000)
-        ids = torch.cat([ids, torch.tensor([token], device=device)])
+        next_ids = torch.tensor([token], device=device)
+        if cached:
+            output_ids.append(token)
+            ids = next_ids
+        else:
+            ids = torch.cat([ids, next_ids])
 
-    runner.tokenizer.decode(ids[prompt_tokens:])
+    runner.tokenizer.decode(output_ids if cached else ids[prompt_tokens:])
     request_latency_ms = (time.perf_counter() - request_start) * 1000
     inter_token_latency_ms = [
         current - previous
@@ -108,7 +125,7 @@ def plot_latency(result: dict, out: str = "baseline_latency.png", start_len: int
     plt.plot(x, latencies, marker=".", linewidth=1)
     plt.xlabel("sequence length (tokens)" if start_len else "decode step")
     plt.ylabel("per-step latency (ms)")
-    plt.title("Naive baseline: forward-pass latency")
+    plt.title("Forward-pass latency")
     plt.grid(True, alpha=0.3)
     plt.savefig(out, dpi=120, bbox_inches="tight")
     plt.close()
@@ -127,7 +144,7 @@ def plot_cumulative_latency(result: dict, out: str = "baseline_cumulative.png",
     plt.plot(x, cumulative_s, linewidth=1.5)
     plt.xlabel("sequence length (tokens)" if start_len else "decode step")
     plt.ylabel("cumulative time (s)")
-    plt.title("Naive baseline: cumulative forward-pass time")
+    plt.title("Cumulative forward-pass time")
     plt.grid(True, alpha=0.3)
     plt.savefig(out, dpi=120, bbox_inches="tight")
     plt.close()
@@ -139,10 +156,12 @@ def main(argv: list[str] | None = None):
     """Run the fixed workload and save its measurements and plots."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--name", default="baseline", help="Folder name under results/ (default: baseline)."
+        "--name", help="Folder name under results/ (default: cached or baseline)."
     )
+    parser.add_argument("--uncached", action="store_true", help="Run the full-sequence baseline.")
     args = parser.parse_args(argv)
-    if not args.name.strip() or args.name in {".", ".."} or "/" in args.name or "\\" in args.name:
+    name = args.name if args.name is not None else ("baseline" if args.uncached else "cached")
+    if not name.strip() or name in {".", ".."} or "/" in name or "\\" in name:
         parser.error("--name must be a single folder name")
 
     project_root = Path(__file__).resolve().parents[1]
@@ -155,7 +174,7 @@ def main(argv: list[str] | None = None):
     print(f"Loading {DEFAULT_MODEL} ...")
     runner = ModelRunner.load(DEFAULT_MODEL)
     params = SamplingParams(temperature=0.0, max_tokens=2000, stop_token_id=None)
-    result = bench_baseline(runner, BASELINE_PROMPT, params)
+    result = bench_baseline(runner, BASELINE_PROMPT, params, cached=not args.uncached)
     print(f"\nForward-pass throughput: {result['forward_tokens_per_sec']:.1f} tok/s "
           f"over {len(result['forward_pass_latencies_ms'])} steps")
     print(f"Prefill: {result['prefill_ms']:.1f} ms | TTFT: {result['ttft_ms']:.1f} ms | "
@@ -165,10 +184,11 @@ def main(argv: list[str] | None = None):
           f"Peak allocated VRAM: {result['peak_allocated_bytes'] / 2**30:.2f} GiB")
 
     timestamp = datetime.now(timezone.utc)
-    run_dir = project_root / "results" / args.name / timestamp.strftime("%Y%m%dT%H%M%S.%fZ")
+    run_dir = project_root / "results" / name / timestamp.strftime("%Y%m%dT%H%M%S.%fZ")
     run_dir.mkdir(parents=True)
     metadata = {
-        "name": args.name,
+        "name": name,
+        "kv_cache": not args.uncached,
         "timestamp_utc": timestamp.isoformat(),
         "git_commit": revision or None,
         "git_status": working_tree.splitlines(),

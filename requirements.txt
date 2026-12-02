@@ -1,7 +1,7 @@
 # Requires a CUDA 12.8-compatible NVIDIA driver.
 --extra-index-url https://download.pytorch.org/whl/cu128
 torch==2.10.0+cu128
-transformers>=4.40
+transformers>=4.56
 accelerate>=0.30
 sentencepiece>=0.2   # TinyLlama uses a Llama/SentencePiece tokenizer
 numpy>=1.26
