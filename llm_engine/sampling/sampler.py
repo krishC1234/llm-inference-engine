@@ -1,4 +1,4 @@
-"""Sampling — turn one logits row into a next-token id (greedy / temp / top-k / top-p)."""
+"""Next-token sampling from model logits."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -16,13 +16,13 @@ class SamplingParams:
 
 
 class Sampler:
-    """Stateless; one `sample()` call produces one token id."""
+    """Select one token per call without storing request state."""
 
     def sample(self, logits: torch.Tensor, params: SamplingParams) -> int:
-        """logits: [vocab] -> next token id. temp==0 is greedy."""
+        """Select a token ID from one vocabulary-wide row of logits."""
         if params.temperature == 0.0:
             return int(logits.argmax())
-        logits = self._apply_temperature(logits, params.temperature)
+        logits = logits / params.temperature
         if params.top_k:
             logits = self._top_k_filter(logits, params.top_k)
         if params.top_p:
@@ -30,24 +30,20 @@ class Sampler:
         probs = torch.softmax(logits, -1)
         return int(torch.multinomial(probs, 1))
 
-
-    def _apply_temperature(self, logits: torch.Tensor, temperature: float) -> torch.Tensor:
-        """Scale logits before softmax: <1 sharpens, >1 flattens."""
-        return logits / temperature
-
     def _top_k_filter(self, logits: torch.Tensor, k: int) -> torch.Tensor:
-        """Keep the k highest logits; mask the rest to -inf."""
+        """Mask logits below the kth-highest score."""
         threshold = torch.topk(logits, k).values[-1]
         logits = logits.clone()
         logits[logits < threshold] = float("-inf")
         return logits
 
     def _top_p_filter(self, logits: torch.Tensor, p: float) -> torch.Tensor:
-        """Nucleus: keep the smallest set of tokens with cumprob >= p; mask the rest."""
+        """Mask tokens after the cumulative probability reaches the threshold."""
         sorted_logits, sorted_idx = torch.sort(logits, descending=True)
         probs = torch.softmax(sorted_logits, dim=-1)
         cumprobs = torch.cumsum(probs, dim=-1)
-        remove_sorted = (cumprobs - probs) >= p        # exclusive prefix keeps the crossing token
+        # Keep the token that first reaches the threshold.
+        remove_sorted = (cumprobs - probs) >= p
         remove = torch.zeros_like(remove_sorted)
         remove.scatter_(-1, sorted_idx, remove_sorted)
         logits = logits.clone()

@@ -1,4 +1,4 @@
-"""Model dimensions, read from the HF config so nothing downstream is hardcoded."""
+"""Model configuration for the inference engine."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -7,12 +7,15 @@ import torch
 from transformers import AutoConfig
 
 
+DEFAULT_MODEL = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+
+
 @dataclass
 class ModelConfig:
     n_layers: int
     hidden_size: int
     n_heads: int
-    n_kv_heads: int              # GQA; falls back to n_heads if absent
+    n_kv_heads: int
     head_dim: int
     vocab_size: int
     max_position: int
@@ -20,7 +23,7 @@ class ModelConfig:
 
     @classmethod
     def from_hf(cls, model_name: str) -> "ModelConfig":
-        """Read dims from the HF config — never hardcode."""
+        """Read model dimensions from a Hugging Face checkpoint config."""
         cfg = AutoConfig.from_pretrained(model_name)
         return cls(
             n_layers = cfg.num_hidden_layers,

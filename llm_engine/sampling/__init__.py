@@ -1,1 +1,1 @@
-"""Sampling: turn logits into token ids."""
+"""Next-token sampling."""

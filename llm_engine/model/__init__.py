@@ -1,1 +1,1 @@
-"""Model runner and attention ops."""
+"""Model loading and execution."""
