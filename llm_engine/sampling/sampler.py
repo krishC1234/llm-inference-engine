@@ -14,6 +14,10 @@ class SamplingParams:
     max_tokens: int = 128
     stop_token_id: int | None = None
 
+    def __post_init__(self) -> None:
+        if self.max_tokens < 0:
+            raise ValueError("max_tokens must be nonnegative")
+
 
 class Sampler:
     """Select one token per call without storing request state."""

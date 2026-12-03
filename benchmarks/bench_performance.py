@@ -18,7 +18,7 @@ import torch
 matplotlib.use("Agg")  # Render PNGs without a display.
 import matplotlib.pyplot as plt
 
-from llm_engine.cache.kv_cache import KVCache
+from llm_engine.cache.kv_cache import BatchedKVCache
 from llm_engine.config import DEFAULT_MODEL
 from llm_engine.model.runner import ModelRunner
 from llm_engine.sampling.sampler import Sampler, SamplingParams
@@ -39,7 +39,7 @@ def bench_baseline(
 
     warmup_ids = torch.tensor(runner.tokenizer.encode(prompt), device=device)
     if cached:
-        warmup_cache = KVCache(runner.config, len(warmup_ids) + params.max_tokens - 1, device)
+        warmup_cache = BatchedKVCache(runner.config, 1, len(warmup_ids) + params.max_tokens - 1, device)
         runner.forward_cached(warmup_ids, warmup_cache)
         if params.max_tokens > 1:
             runner.forward_cached(warmup_ids[-1:], warmup_cache)
@@ -55,7 +55,7 @@ def bench_baseline(
     request_start = time.perf_counter()
     ids = torch.tensor(runner.tokenizer.encode(prompt), device=device)
     prompt_tokens = len(ids)
-    cache = KVCache(runner.config, prompt_tokens + params.max_tokens - 1, device) if cached else None
+    cache = BatchedKVCache(runner.config, 1, prompt_tokens + params.max_tokens - 1, device) if cached else None
     output_ids = []
 
     for _ in range(params.max_tokens):
