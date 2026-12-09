@@ -47,6 +47,13 @@ class BatchedKVCache:
             raise ValueError("Truncation must stay within the populated cache prefix")
         self._layer_lengths[row] = [length] * self.num_layers
 
+    def reset_row(self, row: int) -> None:
+        """Clear a row's written KV state before assigning it to a new request."""
+        self._check_row(row)
+        end = max(self._layer_lengths[row])
+        self._storage[row, ..., :end, :].zero_()
+        self._layer_lengths[row] = [0] * self.num_layers
+
     def _check_row(self, row: int) -> None:
         if not 0 <= row < self.batch_size:
             raise IndexError(f"Invalid cache row: {row}")
@@ -82,12 +89,19 @@ class BatchedKVCache:
         end = self._layer_lengths[row][layer]
         return self._storage[row, layer, 0, :, :end], self._storage[row, layer, 1, :, :end]
 
-    def get_batch(self, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return views through the longest row. Mask shorter rows in attention."""
+    def get_batch(
+        self, layer: int, *,
+        rows: slice | torch.Tensor = slice(None), history_length: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return views through the longest selected row."""
         if not 0 <= layer < self.num_layers:
             raise IndexError(f"Invalid cache layer: {layer}")
-        end = max(lengths[layer] for lengths in self._layer_lengths)
-        return self._storage[:, layer, 0, :, :end], self._storage[:, layer, 1, :, :end]
+        if history_length is None:
+            history_length = max(lengths[layer] for lengths in self._layer_lengths)
+        return (
+            self._storage[rows, layer, 0, :, :history_length],
+            self._storage[rows, layer, 1, :, :history_length],
+        )
 
     def aligned_lengths(self) -> tuple[int, ...]:
         """Return row lengths at a forward boundary, where every layer must agree."""

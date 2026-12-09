@@ -7,25 +7,16 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 from .cache.kv_cache import BatchedKVCache
+from .core.request import output_token_budget
 from .model.runner import ModelRunner
 from .sampling.sampler import Sampler, SamplingParams
-
-
-def _output_token_budget(prompt_length: int, context_limit: int, requested_tokens: int) -> int:
-    remaining_context = context_limit - prompt_length
-    if remaining_context < 0:
-        raise ValueError("Prompt exceeds the model's context limit")
-    max_tokens = min(requested_tokens, remaining_context)
-    if max_tokens > 0 and prompt_length == 0:
-        raise ValueError("Prompt must encode to at least one token")
-    return max_tokens
 
 
 def generate_naive(runner: ModelRunner, prompt: str, params: SamplingParams) -> str:
     """Generate and decode a completion by rerunning the full sequence each step."""
     prompt_ids = runner.tokenizer.encode(prompt)
     t0 = len(prompt_ids)
-    max_tokens = _output_token_budget(t0, runner.config.max_position, params.max_tokens)
+    max_tokens = output_token_budget(t0, runner.config.max_position, params.max_tokens)
     if max_tokens <= 0:
         return runner.tokenizer.decode([])
     ids = torch.tensor(prompt_ids, device=runner.device)
@@ -42,7 +33,7 @@ def generate_naive(runner: ModelRunner, prompt: str, params: SamplingParams) -> 
 def generate_cached(runner: ModelRunner, prompt: str, params: SamplingParams) -> str:
     """Generate a completion by reusing attention state across steps."""
     prompt_ids = runner.tokenizer.encode(prompt)
-    max_tokens = _output_token_budget(len(prompt_ids), runner.config.max_position, params.max_tokens)
+    max_tokens = output_token_budget(len(prompt_ids), runner.config.max_position, params.max_tokens)
     if max_tokens <= 0:
         return runner.tokenizer.decode([])
 
@@ -71,7 +62,7 @@ def generate_batched_completions(
 
     prompt_ids = [runner.tokenizer.encode(prompt) for prompt in prompts]
     remaining = [
-        _output_token_budget(len(ids), runner.config.max_position, settings.max_tokens)
+        output_token_budget(len(ids), runner.config.max_position, settings.max_tokens)
         for ids, settings in zip(prompt_ids, params)
     ]
     token_counts = [len(ids) if budget > 0 else 0 for ids, budget in zip(prompt_ids, remaining)]

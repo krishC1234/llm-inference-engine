@@ -65,15 +65,19 @@ def batched_attention(
     cache: BatchedKVCache,
     token_counts: Sequence[int],
     mask: torch.Tensor,
+    cache_rows: Sequence[int],
+    cache_selection: slice | torch.Tensor,
 ) -> torch.Tensor:
     """Append only real tokens, then attend over each row's own history."""
     batch_size, token_count, _ = hidden_states.shape
     queries, keys, values = _project_qkv(attention, hidden_states, position_embeddings)
     layer = attention.layer_idx
-    for row, count in enumerate(token_counts):
+    for row, (cache_row, count) in enumerate(zip(cache_rows, token_counts)):
         if count:
-            cache.append(row, layer, keys[row, :, :count], values[row, :, :count])
-    keys, values = cache.get_batch(layer)
+            cache.append(cache_row, layer, keys[row, :, :count], values[row, :, :count])
+    keys, values = cache.get_batch(
+        layer, rows=cache_selection, history_length=mask.shape[-1]
+    )
     output = F.scaled_dot_product_attention(
         queries,
         keys,
@@ -83,3 +87,27 @@ def batched_attention(
         enable_gqa=queries.shape[1] != keys.shape[1],
     )
     return attention.o_proj(output.transpose(1, 2).reshape(batch_size, token_count, -1))
+
+
+def packed_attention(
+    attention: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    cache: BatchedKVCache,
+    cache_rows: Sequence[int],
+    spans: Sequence[slice],
+) -> torch.Tensor:
+    """Project packed tokens together and run attention separately per request."""
+    queries, keys, values = _project_qkv(attention, hidden_states, position_embeddings)
+    layer = attention.layer_idx
+    outputs = []
+    for row, span in zip(cache_rows, spans):
+        cache.append(row, layer, keys[0, :, span, :], values[0, :, span, :])
+        history_keys, history_values = cache.get(row, layer)
+        outputs.append(F.scaled_dot_product_attention(
+            queries[:, :, span, :], history_keys.unsqueeze(0), history_values.unsqueeze(0),
+            is_causal=span.stop - span.start > 1, scale=attention.scaling,
+            enable_gqa=queries.shape[1] != history_keys.shape[0],
+        ))
+    output = torch.cat(outputs, dim=2).transpose(1, 2).reshape(1, hidden_states.shape[1], -1)
+    return attention.o_proj(output)

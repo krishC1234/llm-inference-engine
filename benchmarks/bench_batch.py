@@ -1,4 +1,4 @@
-"""Benchmark static batching with replayable request workloads."""
+"""Benchmark static and continuous batching with replayable request workloads."""
 from __future__ import annotations
 
 import argparse
@@ -16,6 +16,8 @@ import torch
 
 from benchmarks.latency import RequestClock, RequestTiming
 from llm_engine.config import DEFAULT_MODEL
+from llm_engine.core.engine import ContinuousBatchEngine
+from llm_engine.core.request import Request as EngineRequest
 from llm_engine.generation import generate_batched_completions
 from llm_engine.model.runner import ModelRunner
 from llm_engine.sampling.sampler import SamplingParams
@@ -159,7 +161,7 @@ def benchmark(
             queue_wait_steps += sum(step - request.arrival_step for request in batch)
             batch_results.append({
                 "start_step": step,
-                "request_ids": [request.request_id for request in batch],
+                "actual_batch_size": len(batch),
                 "elapsed_seconds": batch_seconds,
             })
 
@@ -181,7 +183,7 @@ def benchmark(
                 1 - active_decode_slots / decode_slots if decode_slots else 0.0
             ),
             "mean_active_decode_rows": active_decode_slots / decode_steps if decode_steps else 0.0,
-            "largest_actual_batch": max(len(batch["request_ids"]) for batch in batch_results),
+            "largest_actual_batch": max(batch["actual_batch_size"] for batch in batch_results),
             "batches": batch_results,
         }
         if clock is not None and latency_targets_ms is not None:
@@ -191,45 +193,161 @@ def benchmark(
         return {"batch_size": batch_size, "status": "out_of_memory"}
 
 
+def benchmark_continuous(
+    runner: ModelRunner, requests: list[Request], batch_size: int,
+    latency_targets_ms: tuple[float, float],
+) -> dict:
+    """Replay wall-clock arrivals and time the continuous engine one step at a time."""
+    capacity = max(request.prompt_tokens + request.max_tokens - 1 for request in requests)
+    device = runner.device
+
+    def submit(engine: ContinuousBatchEngine, request: Request) -> None:
+        engine.submit(EngineRequest(
+            request.request_id,
+            tuple(runner.tokenizer.encode(request.prompt)),
+            SamplingParams(temperature=0.0, max_tokens=request.max_tokens),
+        ))
+
+    try:
+        warmup = ContinuousBatchEngine(runner, min(batch_size, 2), capacity)
+        for request in requests[:warmup.cache.batch_size]:
+            submit(warmup, replace(request, max_tokens=min(request.max_tokens, 2)))
+        while warmup.has_work:
+            warmup.step()
+        torch.cuda.synchronize(device)
+        del warmup
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+
+        clock = RequestClock({request.request_id: request.arrival_ms for request in requests})
+        allocation_start = time.perf_counter()
+        engine = ContinuousBatchEngine(runner, batch_size, capacity)
+        torch.cuda.synchronize(device)
+        elapsed = time.perf_counter() - allocation_start
+        trace = []
+        next_request = completed = decode_steps = decode_rows = 0
+
+        while next_request < len(requests) or engine.has_work:
+            now = clock.elapsed_ms()
+            if not engine.has_work and next_request < len(requests):
+                delay = requests[next_request].arrival_ms - now
+                if delay > 0:
+                    time.sleep(delay / 1000)
+                    continue
+            start = time.perf_counter()
+            while next_request < len(requests) and requests[next_request].arrival_ms <= now:
+                submit(engine, requests[next_request])
+                next_request += 1
+            step = engine.step(
+                on_admit=lambda request_id: clock.admit(request_id, clock.elapsed_ms()),
+                on_token=clock.token,
+            )
+            for tokens in step.completed.values():
+                runner.tokenizer.decode(tokens)
+            torch.cuda.synchronize(device)
+            for request_id in step.completed:
+                clock.complete(request_id)
+            seconds = time.perf_counter() - start
+            duration_ms = clock.elapsed_ms()
+            elapsed += seconds
+            previous_completed = completed
+            completed += len(step.completed)
+            if step.decode_count:
+                decode_steps += 1
+                decode_rows += step.decode_count
+            trace.append({
+                "start_step": len(trace),
+                "actual_batch_size": step.actual_batch_size,
+                "elapsed_seconds": seconds,
+            })
+            if completed == len(requests) or completed // 32 > previous_completed // 32:
+                print(f"  {completed}/{len(requests)} requests complete", flush=True)
+
+        output_tokens = sum(request.output_tokens for request in clock.requests.values())
+        return {
+            "batch_size": batch_size,
+            "status": "ok",
+            "output_tokens": output_tokens,
+            "elapsed_seconds": elapsed,
+            "output_tokens_per_second": output_tokens / elapsed,
+            "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
+            "peak_reserved_bytes": torch.cuda.max_memory_reserved(device),
+            "mean_active_decode_rows": decode_rows / decode_steps if decode_steps else 0.0,
+            "largest_actual_batch": max(step["actual_batch_size"] for step in trace),
+            "batches": trace,
+            "latency": clock.summarize(*latency_targets_ms, duration_ms),
+        }
+    except torch.cuda.OutOfMemoryError:
+        return {"batch_size": batch_size, "status": "out_of_memory"}
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--requests", type=int, default=768)
-    parser.add_argument("--arrival-interval-ms", type=float, default=20.0)
-    parser.add_argument("--poisson-seed", type=int, default=42)
-    parser.add_argument("--ttft-target-ms", type=float, default=500.0)
-    parser.add_argument("--tpot-target-ms", type=float, default=50.0)
+    parser.add_argument(
+        "--continuous", action="store_true",
+        help="Replay the saved static workloads with continuous batching.",
+    )
+    parser.add_argument("--requests", type=int)
+    parser.add_argument("--arrival-interval-ms", type=float)
+    parser.add_argument("--poisson-seed", type=int)
+    parser.add_argument("--ttft-target-ms", type=float)
+    parser.add_argument("--tpot-target-ms", type=float)
     args = parser.parse_args(argv)
-    if args.requests < max(BATCH_SIZES):
+    project_root = Path(__file__).resolve().parents[1]
+    results_dir = project_root / "results"
+    static_dir = results_dir / "static-batch"
+    scheduler = "continuous" if args.continuous else "static"
+    defaults = (500.0, 50.0)
+    if args.continuous:
+        if any(value is not None for value in (args.requests, args.arrival_interval_ms, args.poisson_seed)):
+            parser.error("Run the static benchmark first to change the saved workload")
+        workload_path = static_dir / "workloads.json"
+        if not workload_path.is_file():
+            parser.error("Run python -m benchmarks.bench_batch first to save a workload")
+        workload_data = json.loads(workload_path.read_text(encoding="utf-8"))
+        workloads = {
+            name: [Request(**row) for row in rows] for name, rows in workload_data["workloads"].items()
+        }
+        defaults = tuple(workload_data.get("latency_targets_ms", defaults))
+
+    count = args.requests if args.requests is not None else 768
+    interval = args.arrival_interval_ms if args.arrival_interval_ms is not None else 20.0
+    seed = args.poisson_seed if args.poisson_seed is not None else 42
+    if not args.continuous and count < max(BATCH_SIZES):
         parser.error(f"--requests must be at least {max(BATCH_SIZES)}")
-    targets = (args.ttft_target_ms, args.tpot_target_ms)
-    if not all(math.isfinite(value) and value > 0 for value in (*targets, args.arrival_interval_ms)):
+    targets = tuple(
+        value if value is not None else default
+        for value, default in zip((args.ttft_target_ms, args.tpot_target_ms), defaults)
+    )
+    if not all(math.isfinite(value) and value > 0 for value in (*targets, interval)):
         parser.error("Arrival interval and latency targets must be finite and positive")
 
-    project_root = Path(__file__).resolve().parents[1]
     timestamp = datetime.now(timezone.utc)
-    run_dir = project_root / "results" / "static-batch"
+    run_dir = results_dir / f"{scheduler}-batch"
     runner = ModelRunner.load(DEFAULT_MODEL)
-    mixed = build_workload(runner, args.requests, mixed=True)
-    workloads = {
-        "uniform": build_workload(runner, args.requests, mixed=False),
-        "mixed": mixed,
-        "mixed-realtime": [
-            replace(request, arrival_ms=request.request_id * args.arrival_interval_ms)
-            for request in mixed
-        ],
-        "mixed-realtime-poisson": poisson_arrivals(mixed, args.arrival_interval_ms, args.poisson_seed),
-    }
+    if not args.continuous:
+        mixed = build_workload(runner, count, mixed=True)
+        workloads = {
+            "uniform": build_workload(runner, count, mixed=False),
+            "mixed": mixed,
+            "mixed-realtime": [
+                replace(request, arrival_ms=request.request_id * interval) for request in mixed
+            ],
+            "mixed-realtime-poisson": poisson_arrivals(mixed, interval, seed),
+        }
+        workload_data = {
+            "sampling": {"temperature": 0.0, "stop_token_id": None},
+            "arrival_interval_ms": interval,
+            "poisson_seed": seed,
+            "workloads": {name: [asdict(request) for request in requests] for name, requests in workloads.items()},
+        }
     run_dir.mkdir(parents=True, exist_ok=True)
     workload_file = run_dir / "workloads.json"
-    workload_file.write_text(json.dumps({
-        "sampling": {"temperature": 0.0, "stop_token_id": None},
-        "arrival_interval_ms": args.arrival_interval_ms,
-        "poisson_seed": args.poisson_seed,
-        "workloads": {name: [asdict(request) for request in requests] for name, requests in workloads.items()},
-    }, indent=2) + "\n", encoding="utf-8")
+    workload_data["latency_targets_ms"] = targets
+    workload_file.write_text(json.dumps(workload_data, indent=2) + "\n", encoding="utf-8")
 
     report = {
-        "scheduler": "static",
+        "scheduler": scheduler,
         "timestamp_utc": timestamp.isoformat(),
         "git_commit": subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=project_root, capture_output=True, text=True,
@@ -245,13 +363,16 @@ def main(argv: list[str] | None = None) -> None:
         "cuda_version": torch.version.cuda,
         "results": [],
     }
-    report_file = run_dir / "static_batch_metrics.json"
+    report_file = run_dir / f"{scheduler}_batch_metrics.json"
+    if args.continuous:
+        report["prefill_decode_layout"] = "packed"
+    run_case = benchmark_continuous if args.continuous else benchmark
     with (
         (run_dir / "batch_trace.csv").open("w", newline="", encoding="utf-8") as batch_file,
         (run_dir / "request_timings.csv").open("w", newline="", encoding="utf-8") as timing_file,
     ):
         batch_trace = csv.DictWriter(
-            batch_file, ["workload", "batch_size", "start_step", "request_ids", "elapsed_seconds"]
+            batch_file, ["workload", "batch_size", "start_step", "actual_batch_size", "elapsed_seconds"]
         )
         request_timings = csv.DictWriter(timing_file, [
             "workload", "batch_size", "request_id", *(field.name for field in fields(RequestTiming)),
@@ -262,12 +383,9 @@ def main(argv: list[str] | None = None) -> None:
         for name, requests in workloads.items():
             for size in BATCH_SIZES:
                 print(f"Running {name} with batch size {size}", flush=True)
-                result = benchmark(runner, requests, size, targets)
+                result = run_case(runner, requests, size, targets)
                 case = {"workload": name, "batch_size": size}
-                batch_trace.writerows(
-                    {**case, **batch, "request_ids": " ".join(map(str, batch["request_ids"]))}
-                    for batch in result.pop("batches", [])
-                )
+                batch_trace.writerows({**case, **batch} for batch in result.pop("batches", []))
                 if "latency" in result:
                     request_timings.writerows(
                         {**case, **request} for request in result["latency"].pop("requests")

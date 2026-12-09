@@ -22,6 +22,7 @@ class RequestClock:
 
     def __init__(self, arrivals_ms: dict[int, float]):
         self.requests = {key: RequestTiming(value) for key, value in arrivals_ms.items()}
+        self._token_gaps_ms: list[float] = []
         self._start = time.perf_counter()
 
     def elapsed_ms(self) -> float:
@@ -35,6 +36,8 @@ class RequestClock:
         timestamp = self.elapsed_ms()
         if request.first_token_ms is None:
             request.first_token_ms = timestamp
+        if request.last_token_ms is not None:
+            self._token_gaps_ms.append(timestamp - request.last_token_ms)
         request.last_token_ms = timestamp
         request.output_tokens += 1
 
@@ -63,6 +66,10 @@ class RequestClock:
             })
         ttft_values = [row["ttft_ms"] for row in requests if row["ttft_ms"] is not None]
         tpot_values = [row["tpot_ms"] for row in requests if row["tpot_ms"] is not None]
+        queue_waits = [
+            row["admitted_ms"] - row["arrival_ms"]
+            for row in requests if row["admitted_ms"] is not None
+        ]
         return {
             "ttft_target_ms": ttft_target_ms,
             "tpot_target_ms": tpot_target_ms,
@@ -71,5 +78,8 @@ class RequestClock:
             "goodput_requests_per_second": good_requests * 1000 / duration_ms,
             "p95_ttft_ms": float(np.percentile(ttft_values, 95)) if ttft_values else None,
             "p95_tpot_ms": float(np.percentile(tpot_values, 95)) if tpot_values else None,
+            "p95_itl_ms": float(np.percentile(self._token_gaps_ms, 95)) if self._token_gaps_ms else None,
+            "p99_itl_ms": float(np.percentile(self._token_gaps_ms, 99)) if self._token_gaps_ms else None,
+            "p95_queue_wait_ms": float(np.percentile(queue_waits, 95)) if queue_waits else None,
             "requests": requests,
         }
