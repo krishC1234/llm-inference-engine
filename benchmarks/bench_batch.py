@@ -15,6 +15,7 @@ from pathlib import Path
 import torch
 
 from benchmarks.latency import RequestClock, RequestTiming
+from llm_engine.cache.paged_kv_cache import PagedKVCache
 from llm_engine.config import DEFAULT_MODEL
 from llm_engine.core.engine import ContinuousBatchEngine
 from llm_engine.core.request import Request as EngineRequest
@@ -34,11 +35,18 @@ CONTEXT = (
 @dataclass(frozen=True)
 class Request:
     request_id: int
-    arrival_step: int
     prompt: str
     prompt_tokens: int
     max_tokens: int
     arrival_ms: float = 0.0
+
+
+def requests_from_manifest(manifest: dict) -> dict[str, list[Request]]:
+    """Read saved workloads, including traces with the legacy arrival_step field."""
+    return {
+        name: [Request(**{key: value for key, value in row.items() if key != "arrival_step"}) for row in rows]
+        for name, rows in manifest["workloads"].items()
+    }
 
 
 def build_workload(runner: ModelRunner, count: int, mixed: bool) -> list[Request]:
@@ -52,7 +60,7 @@ def build_workload(runner: ModelRunner, count: int, mixed: bool) -> list[Request
         prompt_tokens = len(runner.tokenizer.encode(prompt))
         if not 0 < prompt_tokens <= runner.config.max_position - output_tokens:
             raise ValueError(f"Request {index} does not fit the model context")
-        requests.append(Request(index, 0, prompt, prompt_tokens, output_tokens))
+        requests.append(Request(index, prompt, prompt_tokens, output_tokens))
     return requests
 
 
@@ -63,20 +71,16 @@ def schedule_static_batches(
     start = 0
     step = 0
     while start < len(requests):
-        step = max(step, requests[start].arrival_step)
+        end = min(start + batch_size, len(requests))
         if clock is not None:
             delay_ms = requests[start].arrival_ms - clock.elapsed_ms()
             if delay_ms > 0:
                 time.sleep(delay_ms / 1000)
             now_ms = clock.elapsed_ms()
-        end = start + 1
-        while end < min(start + batch_size, len(requests)):
-            request = requests[end]
-            if (clock is None and request.arrival_step > step) or (
-                clock is not None and request.arrival_ms > now_ms
-            ):
-                break
-            end += 1
+            limit = end
+            end = start + 1
+            while end < limit and requests[end].arrival_ms <= now_ms:
+                end += 1
         batch = requests[start:end]
         yield step, batch
         step += max(request.max_tokens for request in batch)
@@ -118,17 +122,14 @@ def benchmark(
 ) -> dict:
     """Time complete batches and record logical scheduler events."""
     device = runner.device
-    realtime = any(request.arrival_ms for request in requests)
     decode_steps = 0
     decode_slots = 0
     prefill_slots = 0
-    queue_wait_steps = 0
     batch_results = []
     completed_requests = 0
 
     try:
-        warmup = next(schedule_static_batches(requests, batch_size))[1][:2]
-        run_benchmark_batch(runner, warmup)
+        run_benchmark_batch(runner, requests[:min(batch_size, 2)])
         torch.cuda.synchronize(device)
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(device)
@@ -158,7 +159,6 @@ def benchmark(
             decode_steps += batch_decode_steps
             decode_slots += len(batch) * batch_decode_steps
             prefill_slots += len(batch) * max(request.prompt_tokens for request in batch)
-            queue_wait_steps += sum(step - request.arrival_step for request in batch)
             batch_results.append({
                 "start_step": step,
                 "actual_batch_size": len(batch),
@@ -177,7 +177,6 @@ def benchmark(
             "output_tokens_per_second": output_tokens / elapsed,
             "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
             "peak_reserved_bytes": torch.cuda.max_memory_reserved(device),
-            "mean_queue_wait_steps": None if realtime else queue_wait_steps / len(requests),
             "prefill_padding_fraction": 1 - active_prefill_slots / prefill_slots,
             "finished_decode_slot_fraction": (
                 1 - active_decode_slots / decode_slots if decode_slots else 0.0
@@ -195,7 +194,7 @@ def benchmark(
 
 def benchmark_continuous(
     runner: ModelRunner, requests: list[Request], batch_size: int,
-    latency_targets_ms: tuple[float, float],
+    latency_targets_ms: tuple[float, float], *, kv_blocks: int | None = None, measure_cache: bool = False,
 ) -> dict:
     """Replay wall-clock arrivals and time the continuous engine one step at a time."""
     capacity = max(request.prompt_tokens + request.max_tokens - 1 for request in requests)
@@ -209,7 +208,7 @@ def benchmark_continuous(
         ))
 
     try:
-        warmup = ContinuousBatchEngine(runner, min(batch_size, 2), capacity)
+        warmup = ContinuousBatchEngine(runner, min(batch_size, 2), capacity, kv_blocks=kv_blocks)
         for request in requests[:warmup.cache.batch_size]:
             submit(warmup, replace(request, max_tokens=min(request.max_tokens, 2)))
         while warmup.has_work:
@@ -221,11 +220,13 @@ def benchmark_continuous(
 
         clock = RequestClock({request.request_id: request.arrival_ms for request in requests})
         allocation_start = time.perf_counter()
-        engine = ContinuousBatchEngine(runner, batch_size, capacity)
+        engine = ContinuousBatchEngine(runner, batch_size, capacity, kv_blocks=kv_blocks)
         torch.cuda.synchronize(device)
         elapsed = time.perf_counter() - allocation_start
         trace = []
+        used_positions = assigned_positions = 0
         next_request = completed = decode_steps = decode_rows = 0
+        preemptions = recomputed_tokens = 0
 
         while next_request < len(requests) or engine.has_work:
             now = clock.elapsed_ms()
@@ -250,11 +251,20 @@ def benchmark_continuous(
             seconds = time.perf_counter() - start
             duration_ms = clock.elapsed_ms()
             elapsed += seconds
+            if measure_cache:
+                lengths = engine.cache.lengths
+                used_positions += sum(lengths)
+                if isinstance(engine.cache, PagedKVCache):
+                    assigned_positions += engine.cache.assigned_tokens
+                else:
+                    assigned_positions += sum(length > 0 for length in lengths) * capacity
             previous_completed = completed
             completed += len(step.completed)
             if step.decode_count:
                 decode_steps += 1
                 decode_rows += step.decode_count
+            preemptions += step.preemptions
+            recomputed_tokens += step.recomputed_tokens
             trace.append({
                 "start_step": len(trace),
                 "actual_batch_size": step.actual_batch_size,
@@ -264,7 +274,7 @@ def benchmark_continuous(
                 print(f"  {completed}/{len(requests)} requests complete", flush=True)
 
         output_tokens = sum(request.output_tokens for request in clock.requests.values())
-        return {
+        result = {
             "batch_size": batch_size,
             "status": "ok",
             "output_tokens": output_tokens,
@@ -277,6 +287,16 @@ def benchmark_continuous(
             "batches": trace,
             "latency": clock.summarize(*latency_targets_ms, duration_ms),
         }
+        if measure_cache:
+            result["kv_cache"] = {
+                "storage_bytes": engine.cache.size_bytes,
+                "mean_used_positions": used_positions / len(trace),
+                "mean_unused_assigned_positions": (assigned_positions - used_positions) / len(trace),
+            }
+        if kv_blocks is not None:
+            result["preemptions"] = preemptions
+            result["recomputed_tokens"] = recomputed_tokens
+        return result
     except torch.cuda.OutOfMemoryError:
         return {"batch_size": batch_size, "status": "out_of_memory"}
 
@@ -305,9 +325,7 @@ def main(argv: list[str] | None = None) -> None:
         if not workload_path.is_file():
             parser.error("Run python -m benchmarks.bench_batch first to save a workload")
         workload_data = json.loads(workload_path.read_text(encoding="utf-8"))
-        workloads = {
-            name: [Request(**row) for row in rows] for name, rows in workload_data["workloads"].items()
-        }
+        workloads = requests_from_manifest(workload_data)
         defaults = tuple(workload_data.get("latency_targets_ms", defaults))
 
     count = args.requests if args.requests is not None else 768

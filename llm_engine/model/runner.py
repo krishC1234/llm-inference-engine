@@ -7,6 +7,7 @@ from itertools import accumulate
 import torch
 
 from ..cache.kv_cache import BatchedKVCache
+from ..cache.paged_kv_cache import PagedKVCache
 from ..config import ModelConfig
 from .attention import batched_attention, cached_attention, packed_attention
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -72,7 +73,7 @@ class ModelRunner:
 
     @torch.no_grad()
     def forward_batched(
-        self, input_ids: torch.Tensor, cache: BatchedKVCache, token_counts: Sequence[int],
+        self, input_ids: torch.Tensor, cache: BatchedKVCache | PagedKVCache, token_counts: Sequence[int],
         *, cache_rows: Sequence[int] | None = None,
     ) -> torch.Tensor:
         """Process right-padded inputs and return last-token logits for each row.
@@ -101,12 +102,12 @@ class ModelRunner:
 
         lengths = cache.aligned_lengths()
         starts = [lengths[row] for row in cache_rows]
-        history_length = max(start + count for start, count in zip(starts, token_counts))
+        ends = [start + count for start, count in zip(starts, token_counts)]
+        history_length = max(ends)
         if history_length > cache.capacity:
             raise ValueError("Batched input exceeds cache capacity")
 
         ids = input_ids.to(self.device)
-        cache_selection = torch.tensor(cache_rows, device=ids.device)
         counts = torch.tensor(token_counts, device=ids.device)
         offsets = torch.arange(ids.shape[1], device=ids.device)
         valid = offsets < counts[:, None]
@@ -117,6 +118,10 @@ class ModelRunner:
         position_embeddings = decoder.rotary_emb(hidden, position_ids)
 
         try:
+            if isinstance(cache, PagedKVCache):
+                cache_selection = cache.prepare(cache_rows, ends, width=history_length)
+            else:
+                cache_selection = torch.tensor(cache_rows, device=ids.device)
             for layer in decoder.layers:
                 hidden = hidden + batched_attention(
                     layer.self_attn, layer.input_layernorm(hidden), position_embeddings,
@@ -134,7 +139,7 @@ class ModelRunner:
 
     @torch.no_grad()
     def forward_packed(
-        self, input_ids: torch.Tensor, cache: BatchedKVCache, token_counts: Sequence[int],
+        self, input_ids: torch.Tensor, cache: BatchedKVCache | PagedKVCache, token_counts: Sequence[int],
         *, cache_rows: Sequence[int],
     ) -> torch.Tensor:
         """Process packed whole prompts and single-token decodes."""
@@ -153,7 +158,8 @@ class ModelRunner:
 
         lengths = cache.aligned_lengths()
         starts = [lengths[row] for row in cache_rows]
-        if any(start + count > cache.capacity for start, count in zip(starts, token_counts)):
+        ends = [start + count for start, count in zip(starts, token_counts)]
+        if max(ends) > cache.capacity:
             raise ValueError("Packed input exceeds cache capacity")
         if any(start > 0 and count != 1 for start, count in zip(starts, token_counts)):
             raise ValueError("Packed decode requires one token per cached row")
@@ -167,6 +173,8 @@ class ModelRunner:
         hidden = decoder.embed_tokens(ids)
         position_embeddings = decoder.rotary_emb(hidden, position_ids)
         try:
+            if isinstance(cache, PagedKVCache):
+                cache.prepare(cache_rows, ends)
             for layer in decoder.layers:
                 hidden = hidden + packed_attention(
                     layer.self_attn, layer.input_layernorm(hidden), position_embeddings,

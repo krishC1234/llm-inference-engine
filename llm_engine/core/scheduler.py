@@ -1,7 +1,8 @@
-"""FIFO admission into fixed cache rows."""
+"""Admission into fixed cache rows."""
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 
 from .request import ActiveRequest, Request
 
@@ -13,7 +14,7 @@ class Scheduler:
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
         self.batch_size = batch_size
-        self._waiting: deque[Request] = deque()
+        self._waiting: deque[ActiveRequest] = deque()
         self._running: dict[int, ActiveRequest] = {}
         self._request_ids: set[int] = set()
 
@@ -31,20 +32,39 @@ class Scheduler:
         """Queue a request once it has arrived."""
         if request.request_id in self._request_ids:
             raise ValueError(f"Request {request.request_id} is already queued or running")
-        self._waiting.append(request)
+        self._waiting.append(ActiveRequest(request))
         self._request_ids.add(request.request_id)
 
-    def admit(self) -> list[int]:
-        """Fill available rows in FIFO order and return the admitted request IDs."""
+    def admit(self, can_admit: Callable[[int], bool] | None = None) -> list[int]:
+        """Fill free rows from the queue, with one pass of backfilling per blocked request."""
         admitted = []
-        for row in range(self.batch_size):
-            if not self._waiting:
-                break
-            if row not in self._running:
-                request = self._waiting.popleft()
-                self._running[row] = ActiveRequest(request)
-                admitted.append(request.request_id)
+        skipped = []
+        bypassed_count = 0
+        free_rows = (row for row in range(self.batch_size) if row not in self._running)
+        row = next(free_rows, None)
+        try:
+            while self._waiting and row is not None:
+                state = self._waiting[0]
+                if can_admit is not None and not can_admit(state.next_cache_tokens):
+                    if state.admission_bypassed:
+                        break
+                    skipped.append(self._waiting.popleft())
+                    continue
+
+                self._running[row] = self._waiting.popleft()
+                state.admission_bypassed = False
+                admitted.append(state.request.request_id)
+                bypassed_count = len(skipped)
+                row = next(free_rows, None)
+        finally:
+            for state in skipped[:bypassed_count]:
+                state.admission_bypassed = True
+            self._waiting.extendleft(reversed(skipped))
         return admitted
+
+    def preempt(self, row: int) -> None:
+        """Put a paused request back before any waiting requests."""
+        self._waiting.appendleft(self._running.pop(row))
 
     def finish(self, row: int) -> ActiveRequest:
         """Release a row and return the finished request's state."""

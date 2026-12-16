@@ -8,6 +8,7 @@ from torch.nn import functional as F
 from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
 
 from ..cache.kv_cache import BatchedKVCache
+from ..cache.paged_kv_cache import PagedKVCache
 
 
 def _project_qkv(
@@ -62,11 +63,11 @@ def batched_attention(
     attention: torch.nn.Module,
     hidden_states: torch.Tensor,
     position_embeddings: tuple[torch.Tensor, torch.Tensor],
-    cache: BatchedKVCache,
+    cache: BatchedKVCache | PagedKVCache,
     token_counts: Sequence[int],
     mask: torch.Tensor,
     cache_rows: Sequence[int],
-    cache_selection: slice | torch.Tensor,
+    cache_selection: torch.Tensor,
 ) -> torch.Tensor:
     """Append only real tokens, then attend over each row's own history."""
     batch_size, token_count, _ = hidden_states.shape
@@ -93,7 +94,7 @@ def packed_attention(
     attention: torch.nn.Module,
     hidden_states: torch.Tensor,
     position_embeddings: tuple[torch.Tensor, torch.Tensor],
-    cache: BatchedKVCache,
+    cache: BatchedKVCache | PagedKVCache,
     cache_rows: Sequence[int],
     spans: Sequence[slice],
 ) -> torch.Tensor:

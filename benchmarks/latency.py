@@ -29,7 +29,9 @@ class RequestClock:
         return (time.perf_counter() - self._start) * 1000
 
     def admit(self, request_id: int, timestamp_ms: float) -> None:
-        self.requests[request_id].admitted_ms = timestamp_ms
+        request = self.requests[request_id]
+        if request.admitted_ms is None:
+            request.admitted_ms = timestamp_ms
 
     def token(self, request_id: int) -> None:
         request = self.requests[request_id]

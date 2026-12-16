@@ -25,6 +25,13 @@ class Request:
     prompt_ids: tuple[int, ...]
     params: SamplingParams
 
+    @property
+    def cache_tokens(self) -> int:
+        """Return the most KV positions this request will write."""
+        if self.params.max_tokens == 0:
+            return 0
+        return len(self.prompt_ids) + self.params.max_tokens - 1
+
 
 @dataclass
 class ActiveRequest:
@@ -32,8 +39,16 @@ class ActiveRequest:
 
     request: Request
     output_ids: list[int] = field(default_factory=list)
+    admission_bypassed: bool = False
 
     @property
     def remaining_tokens(self) -> int:
         """Return the unused output budget."""
         return self.request.params.max_tokens - len(self.output_ids)
+
+    @property
+    def next_cache_tokens(self) -> int:
+        """Return the cached length after the next model step."""
+        if self.remaining_tokens == 0:
+            return 0
+        return len(self.request.prompt_ids) + len(self.output_ids)
