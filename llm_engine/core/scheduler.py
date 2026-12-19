@@ -71,3 +71,12 @@ class Scheduler:
         state = self._running.pop(row)
         self._request_ids.remove(state.request.request_id)
         return state
+
+    def cancel(self, request_ids: set[int]) -> list[int]:
+        """Remove cancelled requests and return the rows they occupied."""
+        self._waiting = deque(state for state in self._waiting if state.request.request_id not in request_ids)
+        rows = [row for row, state in self._running.items() if state.request.request_id in request_ids]
+        for row in rows:
+            self.finish(row)
+        self._request_ids.difference_update(request_ids)
+        return rows

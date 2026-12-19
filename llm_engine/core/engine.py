@@ -67,6 +67,11 @@ class ContinuousBatchEngine:
             raise ValueError(f"Request {request.request_id} exceeds the cache row capacity")
         self.scheduler.submit(queued)
 
+    def cancel(self, request_ids: set[int]) -> None:
+        """Drop cancelled requests and release their KV cache rows."""
+        for row in self.scheduler.cancel(request_ids):
+            self.cache.reset_row(row)
+
     def _admit_on_demand(self, cache: PagedKVCache) -> tuple[list[int], int]:
         """Budget the next step, pausing newer requests to let older ones grow."""
         demand = {row: cache.additional_blocks(row, state.next_cache_tokens)

@@ -2,7 +2,11 @@
 --extra-index-url https://download.pytorch.org/whl/cu128
 torch==2.10.0+cu128
 transformers>=4.56
+tokenizers>=0.22,<1
 accelerate>=0.30
 sentencepiece>=0.2   # TinyLlama uses a Llama/SentencePiece tokenizer
 numpy>=1.26
 matplotlib>=3.8
+fastapi>=0.115
+uvicorn>=0.30
+httpx>=0.28,<1

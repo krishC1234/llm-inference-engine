@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f1eb">
+  <title>Krish’s LLM Engine</title>
+  <link rel="stylesheet" href="/assets/styles.css?v=2">
+  <script src="/assets/generate.js?v=4" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <h1>Krish’s LLM Engine</h1>
+    <div class="workspace">
+      <form id="generate-form" class="panel composer">
+        <div class="panel-heading">
+          <label class="panel-title" for="prompt">Prompt</label>
+        </div>
+        <textarea id="prompt" name="prompt" required placeholder="Enter a prompt…"></textarea>
+        <div class="actions">
+          <button id="clear-button" type="button">Clear</button>
+          <button id="generate-button" type="button" aria-keyshortcuts="Control+Enter Meta+Enter">
+            <span id="generate-label">Generate</span><span id="generate-icon" aria-hidden="true">→</span>
+          </button>
+        </div>
+        <p id="error" role="alert" hidden></p>
+      </form>
+
+      <section class="panel response" aria-labelledby="response-title">
+        <div class="panel-heading">
+          <h2 id="response-title" class="panel-title">Response</h2>
+          <button id="copy-button" type="button" disabled>Copy</button>
+        </div>
+        <div id="response-window" class="response-body" tabindex="0" role="region" aria-label="Generated text">
+          <div id="output" data-state="empty">Waiting for a prompt</div>
+        </div>
+        <dl class="measurements">
+          <div><dt><abbr title="Time to first token">TTFT</abbr></dt><dd id="ttft">—</dd></div>
+          <div><dt><abbr title="Average time per output token after the first">TPOT</abbr></dt><dd id="tpot">—</dd></div>
+          <div><dt>Total time</dt><dd id="total-time">—</dd></div>
+          <div><dt>Output tokens</dt><dd id="output-tokens">—</dd></div>
+        </dl>
+        <p id="status" class="sr-only" role="status"></p>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
