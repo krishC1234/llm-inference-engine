@@ -99,7 +99,9 @@ def _advance(
                 request_id=job.request_id,
                 prompt_ids=tuple(prompt_ids),
                 params=SamplingParams(
-                    temperature=0.0,
+                    temperature=0.7 if job.body.do_sample else 0.0,
+                    top_p=0.9 if job.body.do_sample else None,
+                    repetition_penalty=1.1 if job.body.do_sample else 1.0,
                     max_tokens=job.body.max_tokens or engine.cache.capacity,
                     stop_token_id=tokenizer.eos_token_id,
                 ),

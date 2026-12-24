@@ -1,7 +1,9 @@
 """Next-token sampling from model logits."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+from math import isfinite
 
 import torch
 
@@ -13,17 +15,28 @@ class SamplingParams:
     top_p: float | None = None
     max_tokens: int = 128
     stop_token_id: int | None = None
+    repetition_penalty: float = 1.0
 
     def __post_init__(self) -> None:
         if self.max_tokens < 0:
             raise ValueError("max_tokens must be nonnegative")
+        if not isfinite(self.repetition_penalty) or self.repetition_penalty <= 0:
+            raise ValueError("repetition_penalty must be finite and positive")
 
 
 class Sampler:
     """Select one token per call without storing request state."""
 
-    def sample(self, logits: torch.Tensor, params: SamplingParams) -> int:
+    def sample(
+        self, logits: torch.Tensor, params: SamplingParams, output_ids: Sequence[int] | torch.Tensor = (),
+    ) -> int:
         """Select a token ID from one vocabulary-wide row of logits."""
+        penalty = params.repetition_penalty
+        if penalty != 1.0 and len(output_ids):
+            seen = torch.as_tensor(output_ids, device=logits.device, dtype=torch.long)
+            scores = logits.index_select(0, seen)
+            adjusted = torch.where(scores < 0, scores * penalty, scores / penalty)
+            logits = logits.scatter(0, seen, adjusted)
         if params.temperature == 0.0:
             return int(logits.argmax())
         logits = logits / params.temperature

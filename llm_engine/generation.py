@@ -23,7 +23,7 @@ def generate_naive(runner: ModelRunner, prompt: str, params: SamplingParams) -> 
     sampler = Sampler()
     for _ in range(max_tokens):
         logits = runner.forward(ids)
-        token = sampler.sample(logits[-1], params)
+        token = sampler.sample(logits[-1], params, ids[t0:])
         if token == params.stop_token_id:
             break
         ids = torch.cat([ids, torch.tensor([token], device=runner.device)])
@@ -43,7 +43,7 @@ def generate_cached(runner: ModelRunner, prompt: str, params: SamplingParams) ->
     ids = torch.tensor(prompt_ids, device=runner.device)
     for _ in range(max_tokens):
         logits = runner.forward_cached(ids, cache)
-        token = sampler.sample(logits[-1], params)
+        token = sampler.sample(logits[-1], params, output_ids)
         if token == params.stop_token_id:
             break
         output_ids.append(token)
@@ -88,7 +88,7 @@ def generate_batched_completions(
             if not count:
                 continue
             settings = params[row]
-            token = sampler.sample(logits[row], settings)
+            token = sampler.sample(logits[row], settings, output_ids[row])
             if token == settings.stop_token_id:
                 continue
             output_ids[row].append(token)

@@ -149,7 +149,7 @@ class ContinuousBatchEngine:
 
         try:
             sampled = {
-                row: self.sampler.sample(row_logits, running[row].request.params)
+                row: self.sampler.sample(row_logits, running[row].request.params, running[row].output_ids)
                 for row, row_logits in zip(rows, logits)
             }
         except Exception:

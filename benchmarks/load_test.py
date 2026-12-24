@@ -47,7 +47,8 @@ async def send_request(
     timing = RequestTiming(request.request_id, request.arrival_ms, (request_started_at - deadline) * 1000)
     try:
         async with asyncio.timeout(timeout), client.stream(
-            "POST", "/generate", json={"prompt": request.prompt, "max_tokens": request.max_tokens},
+            "POST", "/generate",
+            json={"prompt": request.prompt, "max_tokens": request.max_tokens, "do_sample": False},
         ) as response:
             response.raise_for_status()
             if response.headers.get("content-type", "").split(";", 1)[0] != "text/event-stream":
