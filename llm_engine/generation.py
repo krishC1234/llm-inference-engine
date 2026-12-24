@@ -12,24 +12,6 @@ from .model.runner import ModelRunner
 from .sampling.sampler import Sampler, SamplingParams
 
 
-def generate_naive(runner: ModelRunner, prompt: str, params: SamplingParams) -> str:
-    """Generate and decode a completion by rerunning the full sequence each step."""
-    prompt_ids = runner.tokenizer.encode(prompt)
-    t0 = len(prompt_ids)
-    max_tokens = output_token_budget(t0, runner.config.max_position, params.max_tokens)
-    if max_tokens <= 0:
-        return runner.tokenizer.decode([])
-    ids = torch.tensor(prompt_ids, device=runner.device)
-    sampler = Sampler()
-    for _ in range(max_tokens):
-        logits = runner.forward(ids)
-        token = sampler.sample(logits[-1], params, ids[t0:])
-        if token == params.stop_token_id:
-            break
-        ids = torch.cat([ids, torch.tensor([token], device=runner.device)])
-    return runner.tokenizer.decode(ids[t0:])
-
-
 def generate_cached(runner: ModelRunner, prompt: str, params: SamplingParams) -> str:
     """Generate a completion by reusing attention state across steps."""
     prompt_ids = runner.tokenizer.encode(prompt)

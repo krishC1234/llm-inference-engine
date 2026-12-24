@@ -2,6 +2,8 @@
 
 A single-GPU LLM engine with continuous batching, a paged KV cache, and a streaming HTTPS web UI.
 
+The HTTPS server runs the optimized engine by default. The [benchmark suite](#benchmark) doubles as a playground for comparing earlier implementations, measuring speedups, and testing your own changes.
+
 [Read the project report (PDF)](docs/LLM_Inference_Engine.pdf)
 
 ![Krish’s LLM Engine showing a prompt, a generated response, and timing metrics](docs/serving-ui.png)

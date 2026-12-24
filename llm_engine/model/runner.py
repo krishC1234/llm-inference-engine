@@ -52,7 +52,6 @@ class ModelRunner:
             and config.dtype == torch.float16 and config.head_dim in (64, 128)
         ):
             load_paged_attention(model.device, config.head_dim)
-        print(torch.cuda.memory_allocated() / 1e9)  # Report allocated CUDA memory in GB.
         return cls(model, config, tokenizer, device, cuda_paged_attention=cuda_paged_attention)
 
     @torch.no_grad()
