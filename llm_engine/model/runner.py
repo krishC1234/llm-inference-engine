@@ -195,8 +195,6 @@ class ModelRunner:
         if max(ends) > cache.capacity:
             raise ValueError("Packed input exceeds cache capacity")
         use_packed_cuda = self._use_packed_cuda(cache, input_ids.numel())
-        if not use_packed_cuda and any(start > 0 and count != 1 for start, count in zip(starts, token_counts)):
-            raise ValueError("Packed decode requires one token per cached row")
         offsets = list(accumulate(token_counts, initial=0))
         ids = input_ids.to(self.device).unsqueeze(0)
         positions = [position for start, count in zip(starts, token_counts)

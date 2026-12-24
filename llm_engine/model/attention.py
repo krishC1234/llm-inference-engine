@@ -106,9 +106,15 @@ def pytorch_packed_attention(
     for row, span in zip(cache_rows, spans):
         cache.append(row, layer, keys[0, :, span, :], values[0, :, span, :])
         history_keys, history_values = cache.get(row, layer)
+        query_count = span.stop - span.start
+        history_length = history_keys.shape[1]
+        mask = None
+        if 1 < query_count < history_length:
+            keys_at = torch.arange(history_length, device=queries.device)
+            mask = keys_at <= keys_at[-query_count:].unsqueeze(1)
         outputs.append(F.scaled_dot_product_attention(
             queries[:, :, span, :], history_keys.unsqueeze(0), history_values.unsqueeze(0),
-            is_causal=span.stop - span.start > 1, scale=attention.scaling,
+            attn_mask=mask, is_causal=query_count > 1 and mask is None, scale=attention.scaling,
             enable_gqa=queries.shape[1] != history_keys.shape[0],
         ))
     output = torch.cat(outputs, dim=2).transpose(1, 2).reshape(1, hidden_states.shape[1], -1)

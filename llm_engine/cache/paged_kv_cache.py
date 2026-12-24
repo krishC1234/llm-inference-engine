@@ -1,6 +1,7 @@
 """Paged key-value storage backed by a shared block pool."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 
 import torch
@@ -17,13 +18,14 @@ class PagedKVCache(KVCache):
 
     def __init__(
         self, config: ModelConfig, batch_size: int, max_seq_len: int, device: str | torch.device,
-        num_blocks: int, block_size: int = BLOCK_SIZE,
+        num_blocks: int, block_size: int = BLOCK_SIZE, *, prefix_caching: bool = False,
     ):
         super().__init__(config, batch_size, max_seq_len)
         if num_blocks < 1 or block_size < 1:
             raise ValueError("The block count and block size must be positive")
         self.block_size = block_size
         self.num_blocks = num_blocks
+        self.prefix_caching = prefix_caching
         self._storage = torch.zeros(
             (config.n_layers, 2, num_blocks * block_size, config.n_kv_heads, config.head_dim),
             dtype=config.dtype, device=device,
@@ -31,6 +33,10 @@ class PagedKVCache(KVCache):
         self._free_blocks = list(reversed(range(num_blocks)))
         self._block_tables: list[list[int]] = [[] for _ in range(batch_size)]
         self._positions: dict[int, torch.Tensor] = {}
+        self._block_users = [0] * num_blocks
+        self._prefix_blocks: dict[tuple[int, ...], int] = {}
+        self._block_prefixes: dict[int, tuple[int, ...]] = {}
+        self._idle_prefix_blocks: OrderedDict[int, None] = OrderedDict()
 
     def blocks_for(self, length: int) -> int:
         """Return the number of blocks needed to hold a token prefix."""
@@ -38,7 +44,7 @@ class PagedKVCache(KVCache):
 
     @property
     def free_blocks(self) -> int:
-        return len(self._free_blocks)
+        return len(self._free_blocks) + len(self._idle_prefix_blocks)
 
     def additional_blocks(self, row: int, length: int) -> int:
         """Return the physical blocks a row still needs for this length."""
@@ -49,12 +55,74 @@ class PagedKVCache(KVCache):
         """Return the token capacity of the physically assigned blocks."""
         return (self.num_blocks - len(self._free_blocks)) * self.block_size
 
+    def populated_tokens(self) -> int:
+        """Count valid physical positions, including retained prefixes and shared blocks once."""
+        lengths = self.lengths
+        if not self.prefix_caching:
+            return sum(lengths)
+        positions = dict.fromkeys(self._idle_prefix_blocks, self.block_size)
+        for length, table in zip(lengths, self._block_tables):
+            for index, block in enumerate(table):
+                count = min(self.block_size, length - index * self.block_size)
+                positions[block] = max(positions.get(block, 0), count)
+        return sum(positions.values())
+
+    def match_prefix(self, prompt_ids: tuple[int, ...]) -> list[int]:
+        """Find consecutive cached blocks, leaving a token to produce next-token logits."""
+        blocks = []
+        if self._prefix_blocks:
+            for end in range(self.block_size, len(prompt_ids), self.block_size):
+                block = self._prefix_blocks.get(prompt_ids[:end])
+                if block is None:
+                    break
+                blocks.append(block)
+        return blocks
+
+    def admission_blocks(self, length: int, prefix: Sequence[int]) -> int:
+        """Count scratch allocations and cached blocks that will stop being evictable."""
+        return self.blocks_for(length) - sum(block not in self._idle_prefix_blocks for block in prefix)
+
+    def attach_prefix(self, row: int, blocks: list[int]) -> int:
+        """Pin an immutable prefix and set the new row's starting position."""
+        for block in blocks:
+            self._idle_prefix_blocks.pop(block, None)
+            self._block_users[block] += 1
+        self._block_tables[row].extend(blocks)
+        length = len(blocks) * self.block_size
+        self._layer_lengths[row] = [length] * self.num_layers
+        return length
+
+    def remember_prompt(self, row: int, prompt_ids: tuple[int, ...]) -> None:
+        """Make fully computed prompt blocks available to later requests."""
+        for index, block in enumerate(self._block_tables[row][:len(prompt_ids) // self.block_size], 1):
+            prefix = prompt_ids[:index * self.block_size]
+            if prefix not in self._prefix_blocks:
+                self._prefix_blocks[prefix] = block
+                self._block_prefixes[block] = prefix
+
+    def _take_block(self) -> int:
+        if self._free_blocks:
+            block = self._free_blocks.pop()
+        else:
+            block, _ = self._idle_prefix_blocks.popitem(last=False)
+            del self._prefix_blocks[self._block_prefixes.pop(block)]
+        self._block_users[block] = 1
+        return block
+
+    def _release_block(self, block: int) -> None:
+        self._block_users[block] -= 1
+        if self._block_users[block] == 0:
+            if block in self._block_prefixes:
+                self._idle_prefix_blocks[block] = None
+            else:
+                self._free_blocks.append(block)
+
     def _allocate_blocks(self, rows: Sequence[int], ends: Sequence[int]) -> None:
         needed = [self.additional_blocks(row, end) for row, end in zip(rows, ends)]
         if sum(needed) > self.free_blocks:
             raise ValueError("Scheduled step exceeds the free KV block capacity")
         for row, blocks in zip(rows, needed):
-            self._block_tables[row].extend(self._free_blocks.pop() for _ in range(blocks))
+            self._block_tables[row].extend(self._take_block() for _ in range(blocks))
 
     def _physical_positions(self, row: int, end: int) -> list[int]:
         return [
@@ -117,11 +185,29 @@ class PagedKVCache(KVCache):
 
     def truncate(self, row: int, length: int) -> None:
         """Rewind the row and return any blocks beyond its valid prefix."""
-        super().truncate(row, length)
+        self._check_row(row)
         table = self._block_tables[row]
         blocks = self.blocks_for(length)
-        self._free_blocks.extend(reversed(table[blocks:]))
+        tail = table[blocks - 1] if length % self.block_size and 0 < blocks <= len(table) else None
+        shared_tail = tail is not None and tail in self._block_prefixes and self._block_users[tail] > 1
+        if shared_tail and not self.free_blocks and all(self._block_users[block] > 1 for block in table[blocks:]):
+            raise ValueError("Rewinding a shared partial block requires one free KV block")
+        super().truncate(row, length)
+        for block in reversed(table[blocks:]):
+            self._release_block(block)
         del table[blocks:]
+        if tail is not None and tail in self._block_prefixes:
+            if not shared_tail:
+                del self._prefix_blocks[self._block_prefixes.pop(tail)]
+            else:
+                new = self._take_block()
+                width = self.block_size
+                self._storage[:, :, new * width:(new + 1) * width].copy_(
+                    self._storage[:, :, tail * width:(tail + 1) * width]
+                )
+                table[-1] = new
+                self._release_block(tail)
+            self._positions.pop(row, None)
         if row in self._positions:
             self._positions[row] = self._positions[row][:length]
 

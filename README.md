@@ -16,8 +16,6 @@ python -m pip install -r requirements.txt
 
 Terminal mode runs with `python main.py`.
 
-The server uses CUDA paged attention by default for eligible FP16 prefill, decode, and mixed batches. Use `--no-cuda-paged-attention` to compare with PyTorch.
-
 ### Local HTTPS
 
 1. Create a localhost certificate once.
@@ -56,6 +54,7 @@ The server uses CUDA paged attention by default for eligible FP16 prefill, decod
    python -m benchmarks.bench_batch --continuous        # Continuous batching
    python -m benchmarks.bench_paged                     # KV cache capacity
    python -m benchmarks.bench_fused_paged_attention     # Fused CUDA vs. PyTorch
+   python -m benchmarks.bench_prefix_caching            # Shared prompt prefixes
    ```
 
 Results go in `results/`.
@@ -75,7 +74,4 @@ TinyLlama 1.1B FP16 on an RTX 5070 Ti.
 - **Packed continuous batching** reached **581 tokens/s** at 10 requests/s, up from **460** with static batching and **160** unbatched. **768/768 requests** met both latency targets, up from **11/768** with static batching and **3/768** unbatched.
 - **Paged KV cache** raised peak concurrency from **32 to 94 requests** and throughput from **980 to 1,024 tokens/s** on a 768-request burst with the same **301 MiB KV budget**. In separate tests, **15% admission headroom** cut average preemptions from **88 to 32**, and queue backfilling raised burst goodput by **11%**.
 - **Custom CUDA attention** nearly tripled throughput at 50 requests/s. The p95 wait for the first token fell from **27.6 s to 32 ms**.
-
-## Next steps
-
-1. **Prefix caching.** Reuse KV blocks for shared prompt prefixes.
+- **Prefix caching** skipped prefill for **97% of prompt tokens** on the shared-document workload, increasing goodput **10.6×**.

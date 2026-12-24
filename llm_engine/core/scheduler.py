@@ -35,7 +35,7 @@ class Scheduler:
         self._waiting.append(ActiveRequest(request))
         self._request_ids.add(request.request_id)
 
-    def admit(self, can_admit: Callable[[int], bool] | None = None) -> list[int]:
+    def admit(self, can_admit: Callable[[int, ActiveRequest], bool] | None = None) -> list[int]:
         """Fill free rows from the queue, with one pass of backfilling per blocked request."""
         admitted = []
         skipped = []
@@ -45,7 +45,7 @@ class Scheduler:
         try:
             while self._waiting and row is not None:
                 state = self._waiting[0]
-                if can_admit is not None and not can_admit(state.next_cache_tokens):
+                if can_admit is not None and not can_admit(row, state):
                     if state.admission_bypassed:
                         break
                     skipped.append(self._waiting.popleft())

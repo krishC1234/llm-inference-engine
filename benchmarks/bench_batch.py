@@ -195,6 +195,7 @@ def benchmark(
 def benchmark_continuous(
     runner: ModelRunner, requests: list[Request], batch_size: int,
     latency_targets_ms: tuple[float, float], *, kv_blocks: int | None = None, measure_cache: bool = False,
+    prefix_caching: bool = False,
 ) -> dict:
     """Replay wall-clock arrivals and time the continuous engine one step at a time."""
     capacity = max(request.prompt_tokens + request.max_tokens - 1 for request in requests)
@@ -208,7 +209,9 @@ def benchmark_continuous(
         ))
 
     try:
-        warmup = ContinuousBatchEngine(runner, min(batch_size, 2), capacity, kv_blocks=kv_blocks)
+        warmup = ContinuousBatchEngine(
+            runner, min(batch_size, 2), capacity, kv_blocks=kv_blocks, prefix_caching=prefix_caching,
+        )
         for request in requests[:warmup.cache.batch_size]:
             submit(warmup, replace(request, max_tokens=min(request.max_tokens, 2)))
         while warmup.has_work:
@@ -220,13 +223,15 @@ def benchmark_continuous(
 
         clock = RequestClock({request.request_id: request.arrival_ms for request in requests})
         allocation_start = time.perf_counter()
-        engine = ContinuousBatchEngine(runner, batch_size, capacity, kv_blocks=kv_blocks)
+        engine = ContinuousBatchEngine(
+            runner, batch_size, capacity, kv_blocks=kv_blocks, prefix_caching=prefix_caching,
+        )
         torch.cuda.synchronize(device)
         elapsed = time.perf_counter() - allocation_start
         trace = []
         used_positions = assigned_positions = 0
         next_request = completed = decode_steps = decode_rows = 0
-        preemptions = recomputed_tokens = 0
+        preemptions = recomputed_tokens = cached_prompt_tokens = 0
 
         while next_request < len(requests) or engine.has_work:
             now = clock.elapsed_ms()
@@ -252,11 +257,12 @@ def benchmark_continuous(
             duration_ms = clock.elapsed_ms()
             elapsed += seconds
             if measure_cache:
-                lengths = engine.cache.lengths
-                used_positions += sum(lengths)
                 if isinstance(engine.cache, PagedKVCache):
+                    used_positions += engine.cache.populated_tokens()
                     assigned_positions += engine.cache.assigned_tokens
                 else:
+                    lengths = engine.cache.lengths
+                    used_positions += sum(lengths)
                     assigned_positions += sum(length > 0 for length in lengths) * capacity
             previous_completed = completed
             completed += len(step.completed)
@@ -265,6 +271,7 @@ def benchmark_continuous(
                 decode_rows += step.decode_count
             preemptions += step.preemptions
             recomputed_tokens += step.recomputed_tokens
+            cached_prompt_tokens += step.cached_prompt_tokens
             trace.append({
                 "start_step": len(trace),
                 "actual_batch_size": step.actual_batch_size,
@@ -296,6 +303,8 @@ def benchmark_continuous(
         if kv_blocks is not None:
             result["preemptions"] = preemptions
             result["recomputed_tokens"] = recomputed_tokens
+        if prefix_caching:
+            result["cached_prompt_tokens"] = cached_prompt_tokens
         return result
     except torch.cuda.OutOfMemoryError:
         return {"batch_size": batch_size, "status": "out_of_memory"}

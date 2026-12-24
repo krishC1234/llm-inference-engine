@@ -11,7 +11,7 @@ from ..cache.kv_cache import BatchedKVCache
 from ..cache.paged_kv_cache import PagedKVCache
 from ..model.runner import ModelRunner
 from ..sampling.sampler import Sampler
-from .request import Request, output_token_budget
+from .request import ActiveRequest, Request, output_token_budget
 from .scheduler import Scheduler
 
 
@@ -28,6 +28,7 @@ class StepResult:
     decode_count: int = 0
     preemptions: int = 0
     recomputed_tokens: int = 0
+    cached_prompt_tokens: int = 0
 
 
 class ContinuousBatchEngine:
@@ -35,7 +36,14 @@ class ContinuousBatchEngine:
 
     def __init__(
         self, runner: ModelRunner, batch_size: int, max_seq_len: int, *, kv_blocks: int | None = None,
+        prefix_caching: bool = False,
     ):
+        if prefix_caching:
+            if kv_blocks is None:
+                raise ValueError("Prefix caching requires a paged KV cache")
+            rope_type = getattr(runner.model.model.rotary_emb, "rope_type", "default")
+            if "dynamic" in rope_type or rope_type == "longrope":
+                raise ValueError("Prefix caching requires rotary frequencies that stay fixed across requests")
         self.runner = runner
         self.scheduler = Scheduler(batch_size)
         self._admission_headroom_blocks = ((kv_blocks or 0) * PAGED_KV_HEADROOM_PCT + 99) // 100
@@ -43,7 +51,9 @@ class ContinuousBatchEngine:
         if kv_blocks is None:
             self.cache = BatchedKVCache(runner.config, batch_size, max_seq_len, runner.device)
         else:
-            self.cache = PagedKVCache(runner.config, batch_size, max_seq_len, runner.device, kv_blocks)
+            self.cache = PagedKVCache(
+                runner.config, batch_size, max_seq_len, runner.device, kv_blocks, prefix_caching=prefix_caching,
+            )
         self.sampler = Sampler()
 
     @property
@@ -72,25 +82,26 @@ class ContinuousBatchEngine:
         for row in self.scheduler.cancel(request_ids):
             self.cache.reset_row(row)
 
-    def _admit_on_demand(self, cache: PagedKVCache) -> tuple[list[int], int]:
+    def _admit_on_demand(self, cache: PagedKVCache, result: StepResult) -> list[int]:
         """Budget the next step, pausing newer requests to let older ones grow."""
         demand = {row: cache.additional_blocks(row, state.next_cache_tokens)
                   for row, state in self.scheduler.running.items()}
         needed = sum(demand.values())
-        preemptions = 0
         while needed > cache.free_blocks:
             row, blocks = demand.popitem()
             needed -= blocks
             cache.reset_row(row)
             self.scheduler.preempt(row)
-            preemptions += 1
+            result.preemptions += 1
 
         available = cache.free_blocks - needed
         has_active = bool(demand)
 
-        def fits(length: int) -> bool:
+        def fits(row: int, state: ActiveRequest) -> bool:
             nonlocal available, has_active
-            blocks = cache.blocks_for(length)
+            length = state.next_cache_tokens
+            prefix = cache.match_prefix(state.request.prompt_ids) if length and cache.prefix_caching else []
+            blocks = cache.admission_blocks(length, prefix)
             if blocks > available:
                 return False
             # Leave room for growth on admission. An idle engine can start one request that fits.
@@ -98,9 +109,11 @@ class ContinuousBatchEngine:
                 return False
             available -= blocks
             has_active = has_active or blocks > 0
+            if prefix:
+                result.cached_prompt_tokens += cache.attach_prefix(row, prefix)
             return True
 
-        return self.scheduler.admit(fits), preemptions
+        return self.scheduler.admit(fits)
 
     def step(
         self, *, on_admit: Callable[[int], None] | None = None,
@@ -109,7 +122,7 @@ class ContinuousBatchEngine:
         """Prefill new requests and advance ongoing decodes."""
         result = StepResult({}, {})
         if isinstance(self.cache, PagedKVCache):
-            admitted, result.preemptions = self._admit_on_demand(self.cache)
+            admitted = self._admit_on_demand(self.cache, result)
         else:
             admitted = self.scheduler.admit()
         if on_admit is not None:
@@ -122,11 +135,12 @@ class ContinuousBatchEngine:
             if state.remaining_tokens == 0:
                 result.completed[state.request.request_id] = self.scheduler.finish(row).output_ids
                 continue
-            if starts[row]:
+            prompt = state.request.prompt_ids
+            if starts[row] >= len(prompt):
                 row_inputs[row] = (state.output_ids[-1],)
                 result.decode_count += 1
             else:
-                row_inputs[row] = state.request.prompt_ids + tuple(state.output_ids)
+                row_inputs[row] = (prompt + tuple(state.output_ids))[starts[row]:]
                 if state.output_ids:
                     result.recomputed_tokens += len(row_inputs[row]) - 1
         if not row_inputs:
@@ -159,6 +173,9 @@ class ContinuousBatchEngine:
 
         for row, token in sampled.items():
             state = running[row]
+            prompt = state.request.prompt_ids
+            if isinstance(self.cache, PagedKVCache) and self.cache.prefix_caching and starts[row] < len(prompt):
+                self.cache.remember_prompt(row, prompt)
             request_id = state.request.request_id
             stopped = token == state.request.params.stop_token_id
             if not stopped:
