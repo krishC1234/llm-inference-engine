@@ -9,6 +9,7 @@ from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
 
 from ..cache.kv_cache import BatchedKVCache
 from ..cache.paged_kv_cache import PagedKVCache
+from .paged_attention import launch_fused_paged_attention
 
 
 def _project_qkv(
@@ -90,7 +91,7 @@ def batched_attention(
     return attention.o_proj(output.transpose(1, 2).reshape(batch_size, token_count, -1))
 
 
-def packed_attention(
+def pytorch_packed_attention(
     attention: torch.nn.Module,
     hidden_states: torch.Tensor,
     position_embeddings: tuple[torch.Tensor, torch.Tensor],
@@ -112,3 +113,22 @@ def packed_attention(
         ))
     output = torch.cat(outputs, dim=2).transpose(1, 2).reshape(1, hidden_states.shape[1], -1)
     return attention.o_proj(output)
+
+
+def fused_cuda_packed_attention(
+    attention: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    *, cache: PagedKVCache, rows: Sequence[int], ends: Sequence[int], pages: torch.Tensor,
+    slots: torch.Tensor, metadata: torch.Tensor,
+) -> torch.Tensor:
+    """Write packed KV, then attend directly over each query's causal prefix."""
+    queries, keys, values = _project_qkv(attention, hidden_states, position_embeddings)
+    keys, values = cache.append_packed_attention(
+        rows, ends, attention.layer_idx, slots, keys[0].transpose(0, 1), values[0].transpose(0, 1),
+    )
+    queries = queries[0].transpose(0, 1).unsqueeze(2)
+    output = launch_fused_paged_attention(
+        queries, keys, values, pages, cache.block_size, attention.scaling, metadata=metadata,
+    )
+    return attention.o_proj(output.reshape(hidden_states.shape))

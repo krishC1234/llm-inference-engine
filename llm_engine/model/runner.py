@@ -2,32 +2,58 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import partial
 from itertools import accumulate
 
 import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from ..cache.kv_cache import BatchedKVCache
 from ..cache.paged_kv_cache import PagedKVCache
 from ..config import ModelConfig
-from .attention import batched_attention, cached_attention, packed_attention
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from .attention import (
+    batched_attention,
+    cached_attention,
+    fused_cuda_packed_attention,
+    pytorch_packed_attention,
+)
+from .paged_attention import load_paged_attention
 
 
 class ModelRunner:
-    def __init__(self, model, config: ModelConfig, tokenizer=None, device: str = "cuda"):
+    def __init__(
+        self, model, config: ModelConfig, tokenizer=None, device: str = "cuda", *,
+        cuda_paged_attention: bool = False,
+    ):
         self.model = model
         self.config = config
         self.tokenizer = tokenizer
         self.device = device
+        self.cuda_paged_attention = cuda_paged_attention
+
+    def _use_packed_cuda(self, cache: BatchedKVCache | PagedKVCache, query_count: int) -> bool:
+        return (
+            self.cuda_paged_attention and isinstance(cache, PagedKVCache)
+            and torch.device(self.device).type == "cuda"
+            and self.config.dtype == torch.float16 and self.config.head_dim in (64, 128)
+            and query_count <= 65535
+        )
 
     @classmethod
-    def load(cls, model_name: str, device: str = "cuda") -> "ModelRunner":
+    def load(
+        cls, model_name: str, device: str = "cuda", *, cuda_paged_attention: bool = False,
+    ) -> "ModelRunner":
         """Load the model in evaluation mode and its matching tokenizer."""
         config = ModelConfig.from_hf(model_name)
         model = AutoModelForCausalLM.from_pretrained(model_name, dtype=config.dtype).to(device).eval()
         tokenizer = AutoTokenizer.from_pretrained(model_name)
+        if (
+            cuda_paged_attention and model.device.type == "cuda"
+            and config.dtype == torch.float16 and config.head_dim in (64, 128)
+        ):
+            load_paged_attention(model.device, config.head_dim)
         print(torch.cuda.memory_allocated() / 1e9)  # Report allocated CUDA memory in GB.
-        return cls(model, config, tokenizer, device)
+        return cls(model, config, tokenizer, device, cuda_paged_attention=cuda_paged_attention)
 
     @torch.no_grad()
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -107,6 +133,13 @@ class ModelRunner:
         if history_length > cache.capacity:
             raise ValueError("Batched input exceeds cache capacity")
 
+        if self._use_packed_cuda(cache, sum(token_counts)) and all(token_counts):
+            if all(count == input_ids.shape[1] for count in token_counts):
+                packed = input_ids.flatten()
+            else:
+                packed = torch.cat([row[:count] for row, count in zip(input_ids, token_counts)])
+            return self.forward_packed(packed, cache, token_counts, cache_rows=cache_rows)
+
         ids = input_ids.to(self.device)
         counts = torch.tensor(token_counts, device=ids.device)
         offsets = torch.arange(ids.shape[1], device=ids.device)
@@ -161,10 +194,10 @@ class ModelRunner:
         ends = [start + count for start, count in zip(starts, token_counts)]
         if max(ends) > cache.capacity:
             raise ValueError("Packed input exceeds cache capacity")
-        if any(start > 0 and count != 1 for start, count in zip(starts, token_counts)):
+        use_packed_cuda = self._use_packed_cuda(cache, input_ids.numel())
+        if not use_packed_cuda and any(start > 0 and count != 1 for start, count in zip(starts, token_counts)):
             raise ValueError("Packed decode requires one token per cached row")
         offsets = list(accumulate(token_counts, initial=0))
-        spans = [slice(start, end) for start, end in zip(offsets, offsets[1:])]
         ids = input_ids.to(self.device).unsqueeze(0)
         positions = [position for start, count in zip(starts, token_counts)
                      for position in range(start, start + count)]
@@ -173,13 +206,19 @@ class ModelRunner:
         hidden = decoder.embed_tokens(ids)
         position_embeddings = decoder.rotary_emb(hidden, position_ids)
         try:
-            if isinstance(cache, PagedKVCache):
-                cache.prepare(cache_rows, ends)
-            for layer in decoder.layers:
-                hidden = hidden + packed_attention(
-                    layer.self_attn, layer.input_layernorm(hidden), position_embeddings,
-                    cache, cache_rows, spans,
+            if use_packed_cuda:
+                pages, slots, metadata = cache.prepare_packed_attention(cache_rows, starts, ends)
+                attend = partial(
+                    fused_cuda_packed_attention, cache=cache, rows=cache_rows, ends=ends,
+                    pages=pages, slots=slots, metadata=metadata,
                 )
+            else:
+                if isinstance(cache, PagedKVCache):
+                    cache.prepare(cache_rows, ends)
+                spans = [slice(start, end) for start, end in zip(offsets, offsets[1:])]
+                attend = partial(pytorch_packed_attention, cache=cache, cache_rows=cache_rows, spans=spans)
+            for layer in decoder.layers:
+                hidden = hidden + attend(layer.self_attn, layer.input_layernorm(hidden), position_embeddings)
                 hidden = hidden + layer.mlp(layer.post_attention_layernorm(hidden))
             return self.model.lm_head(decoder.norm(hidden[0, last]))
         except Exception:

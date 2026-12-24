@@ -233,12 +233,14 @@ def create_app(
     model_name: str = DEFAULT_MODEL,
     batch_size: int = DEFAULT_BATCH_SIZE,
     kv_blocks: int = DEFAULT_KV_BLOCKS,
+    *,
+    cuda_paged_attention: bool = True,
 ) -> FastAPI:
     """Create the web UI and API around a single long-lived model and cache."""
     request_ids = count()
 
     def load_engine() -> ContinuousBatchEngine:
-        runner = ModelRunner.load(model_name)
+        runner = ModelRunner.load(model_name, cuda_paged_attention=cuda_paged_attention)
         if runner.model.config.model_type != "llama":
             raise ValueError("The serving engine requires a Llama model")
         return ContinuousBatchEngine(runner, batch_size, runner.config.max_position, kv_blocks=kv_blocks)
@@ -303,6 +305,10 @@ def main() -> None:
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--kv-blocks", type=int, default=DEFAULT_KV_BLOCKS)
+    parser.add_argument(
+        "--cuda-paged-attention", action=argparse.BooleanOptionalAction, default=True,
+        help="Use fused CUDA attention on eligible prefill, decode, and mixed steps (default).",
+    )
     args = parser.parse_args()
     if args.batch_size < 1 or args.kv_blocks < 1:
         parser.error("--batch-size and --kv-blocks must be positive")
@@ -315,7 +321,7 @@ def main() -> None:
         tailscale = shutil.which("tailscale")
         if tailscale is None:
             parser.error("--public requires the tailscale CLI on PATH")
-        app = create_app(args.model, args.batch_size, args.kv_blocks)
+        app = create_app(args.model, args.batch_size, args.kv_blocks, cuda_paged_attention=args.cuda_paged_attention)
         try:
             asyncio.run(serve_public(app, args.port, tailscale))
         except KeyboardInterrupt:
@@ -327,7 +333,7 @@ def main() -> None:
     if not args.certfile or not args.keyfile:
         parser.error("Local HTTPS requires --certfile and --keyfile")
     uvicorn.run(
-        create_app(args.model, args.batch_size, args.kv_blocks),
+        create_app(args.model, args.batch_size, args.kv_blocks, cuda_paged_attention=args.cuda_paged_attention),
         host=args.host, port=args.port, workers=1,
         ssl_certfile=args.certfile, ssl_keyfile=args.keyfile,
     )

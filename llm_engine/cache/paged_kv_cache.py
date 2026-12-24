@@ -49,21 +49,25 @@ class PagedKVCache(KVCache):
         """Return the token capacity of the physically assigned blocks."""
         return (self.num_blocks - len(self._free_blocks)) * self.block_size
 
+    def _allocate_blocks(self, rows: Sequence[int], ends: Sequence[int]) -> None:
+        needed = [self.additional_blocks(row, end) for row, end in zip(rows, ends)]
+        if sum(needed) > self.free_blocks:
+            raise ValueError("Scheduled step exceeds the free KV block capacity")
+        for row, blocks in zip(rows, needed):
+            self._block_tables[row].extend(self._free_blocks.pop() for _ in range(blocks))
+
+    def _physical_positions(self, row: int, end: int) -> list[int]:
+        return [
+            block * self.block_size + offset
+            for block in self._block_tables[row] for offset in range(self.block_size)
+        ][:end]
+
     def prepare(
         self, rows: Sequence[int], ends: Sequence[int], *, width: int = 0,
     ) -> torch.Tensor | None:
         """Assign new blocks and build physical token indices once per forward."""
-        needed = [self.additional_blocks(row, end) for row, end in zip(rows, ends)]
-        if sum(needed) > self.free_blocks:
-            raise ValueError("Scheduled step exceeds the free KV block capacity")
-
-        positions = []
-        for row, end, blocks in zip(rows, ends, needed):
-            table = self._block_tables[row]
-            table.extend(self._free_blocks.pop() for _ in range(blocks))
-            positions.append([
-                block * self.block_size + offset for block in table for offset in range(self.block_size)
-            ][:end])
+        self._allocate_blocks(rows, ends)
+        positions = [self._physical_positions(row, end) for row, end in zip(rows, ends)]
         if width:
             selection = torch.tensor(
                 [indices + [0] * (width - len(indices)) for indices in positions],
@@ -76,6 +80,40 @@ class PagedKVCache(KVCache):
             for row, indices in zip(rows, positions)
         )
         return None
+
+    def prepare_packed_attention(
+        self, rows: Sequence[int], starts: Sequence[int], ends: Sequence[int],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Build the block table, write slots, and causal context length for packed queries."""
+        self._allocate_blocks(rows, ends)
+        width = max(len(self._block_tables[row]) for row in rows)
+        pages, slots, metadata = [], [], []
+        for batch_row, (row, start, end) in enumerate(zip(rows, starts, ends)):
+            table = self._block_tables[row]
+            pages.append(table + [0] * (width - len(table)))
+            for position in range(start, end):
+                block, offset = divmod(position, self.block_size)
+                slots.append(table[block] * self.block_size + offset)
+                metadata.append((batch_row, position + 1))
+            self._positions.pop(row, None)
+        device = self._storage.device
+        return (
+            torch.tensor(pages, dtype=torch.int32).to(device, non_blocking=True),
+            torch.tensor(slots, dtype=torch.long).to(device, non_blocking=True),
+            torch.tensor(metadata, dtype=torch.int32).to(device, non_blocking=True),
+        )
+
+    def append_packed_attention(
+        self, rows: Sequence[int], ends: Sequence[int], layer: int, slots: torch.Tensor,
+        keys: torch.Tensor, values: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Write packed tokens and return the layer's physical KV pool."""
+        key_pool, value_pool = self._storage[layer].unbind()
+        key_pool.index_copy_(0, slots, keys)
+        value_pool.index_copy_(0, slots, values)
+        for row, end in zip(rows, ends):
+            self._layer_lengths[row][layer] = end
+        return key_pool, value_pool
 
     def truncate(self, row: int, length: int) -> None:
         """Rewind the row and return any blocks beyond its valid prefix."""
@@ -108,7 +146,10 @@ class PagedKVCache(KVCache):
         end = self._layer_lengths[row][layer]
         history = self._storage[layer]
         if end:
-            history = history.index_select(1, self._positions[row][:end])
+            positions = self._positions.get(row)
+            if positions is None:
+                positions = torch.tensor(self._physical_positions(row, end), device=history.device)
+            history = history.index_select(1, positions[:end])
         else:
             history = history[:, :0]
         keys, values = history.transpose(1, 2).unbind()
